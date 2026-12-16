@@ -166,6 +166,7 @@
   .speak-box .score{font-size:1.6rem;font-weight:900}
   .speak-box .missed{margin-top:6px;font-size:.92rem}
   .speak-box .missed b{color:var(--bad)}
+  .mic-diag{margin-top:10px;font-size:.8rem;color:var(--muted);white-space:pre-line;word-break:break-word;line-height:1.5}
   .q-title{margin:24px 0 12px;font-weight:900;font-size:1.05rem}
   .options{display:grid;gap:10px}
   .opt{text-align:left;width:100%;border:1.5px solid var(--line);background:var(--surface);
@@ -882,7 +883,7 @@ function saveScoreToRanking(score){
 /* ---------- home ---------- */
 function renderHome(){
   quiz = null;
-  stopAudio(); stopRecognition(true);
+  stopAudio(); shutdownMic();
   var day = DATA.days[selectedDay];
   var isToday = selectedDay === todayIdx;
   var cards = Object.keys(LANGS).map(function(lang){
@@ -944,7 +945,7 @@ function startQuiz(lang, day){
   renderQuestion();
 }
 function renderQuestion(){
-  stopAudio(); stopRecognition(true);
+  stopAudio(); enterSpeakScreen(quiz.lang);
   var lang = quiz.lang, day = DATA.days[quiz.day], L = LANGS[lang];
   var item = day[lang][quiz.idx];
   var opts = shuffledOptions(lang, quiz.day, quiz.idx, item);
@@ -962,7 +963,7 @@ function renderQuestion(){
     + '<button class="btn primary" data-listen="1">▶ 읽기</button>'
     + '<button class="btn" data-listen-slow="1">천천히 읽기</button>'
     + '<button class="btn" data-speak="quiz">말하기</button>'
-    + '</div><div id="speak-quiz"></div></section>'
+    + '</div><div id="speak-quiz"></div><div class="mic-diag"></div></section>'
     + '<div class="q-title">이 표현의 뜻은 무엇일까요?</div>'
     + '<div class="options">' + opts.map(function(o, i){
         return '<button class="opt" data-opt="'+i+'"><span class="letter">'+letters[i]+'</span><span>'+esc(o)+'</span></button>';
@@ -970,6 +971,7 @@ function renderQuestion(){
     + '<div id="explain"></div><div id="next-row"></div>'
     + '</div>';
   window.scrollTo(0,0);
+  updateDiag();
 }
 function answer(i){
   if(!quiz || quiz.answered) return;
@@ -995,7 +997,7 @@ function answer(i){
     + (quiz.idx < 5 ? "다음 표현 →" : "결과 보기") + '</button></div>';
 }
 function renderResult(){
-  stopAudio(); stopRecognition(true);
+  stopAudio(); enterSpeakScreen(quiz.lang);
   var lang = quiz.lang, day = DATA.days[quiz.day], L = LANGS[lang];
   var score = quiz.answers.filter(Boolean).length;
   completed[lang + "-" + quiz.day] = score;
@@ -1014,7 +1016,7 @@ function renderResult(){
       + '<button class="btn" data-review-listen="'+i+'">▶ 읽기</button>'
       + '<button class="btn" data-review-slow="'+i+'">천천히 읽기</button>'
       + '<button class="btn" data-speak="review-'+i+'">말하기</button>'
-      + '</div><div id="speak-review-'+i+'"></div></div>';
+      + '</div><div id="speak-review-'+i+'"></div><div class="mic-diag"></div></div>';
   }).join("");
   var others = Object.keys(LANGS).filter(function(l){ return l !== lang; });
   app.innerHTML =
@@ -1032,17 +1034,28 @@ function renderResult(){
     + '<button class="btn primary" data-home="1">처음으로</button>'
     + '</div></div>';
   window.scrollTo(0,0);
+  updateDiag();
   saveScoreToRanking(score);
 }
 
 /* ---------- speaking practice ---------- */
-var rec = null, recState = null;
-/* A recognizer that was aborted but whose onend has not fired yet, and
-   the next session's start waiting on it. See releaseRecognition. */
-var recEnding = null, pendingBegin = null;
-/* When the last recognizer's onend fired; a new session waits a beat
-   past this so iOS has handed the microphone back. */
-var lastRecEndAt = 0;
+/* One long-lived continuous recognizer per language. The first 말하기 tap
+   starts it; after that it is never stopped or aborted between attempts.
+   말하기 only opens a capture window over the running session and
+   종료하기 only closes that window and judges the transcript collected
+   inside it, so a second, third, ... attempt reuses the very session
+   that heard the first one. (Stopping and restarting the recognizer
+   after the spoken feedback left the next session capturing silence on
+   iOS Safari: "음성이 들리지 않았어요" on every retry.)
+   While feedback plays, no window is open, so the feedback voice the
+   microphone picks up is never collected; the next window snapshots the
+   transcript so far and only counts what arrives after it opens.
+   A fresh session is created only when the running one ends on its own
+   (or the language changes, or the user leaves to the home screen). */
+var mic = null;        /* {rec, lang, state, segments, liveText, lastError, denied, bornAt, restartTimer} */
+var capture = null;    /* open capture window {slot, target, btn, baseText, snapshot, closing, earlyUsed, timer, graceTimer} */
+var micWanted = false; /* keep a session alive (auto-recreate if it ends) */
+var micQuickEnds = 0;  /* consecutive sessions that died almost immediately */
 function tokens(lang, text){
   if(lang === "en"){
     return (text.toLowerCase().match(/[a-z']+/g) || []);
@@ -1084,39 +1097,164 @@ function resetSpeakBtn(btn){
   btn.classList.remove("recording");
   btn.removeAttribute("data-speak-stop");
 }
-/* Detach a finished session from its recognizer. If the recognizer was
-   started but its onend has not fired yet (iOS Safari delivers it late,
-   often while the feedback audio is playing), remember it in recEnding:
-   the next session must wait for that onend before starting, or the new
-   session captures silence and the user hears "음성이 들리지 않았어요".
-   stop() is used instead of abort(): aborting leaves the iOS audio
-   session in a state where the next recognizer starts but hears nothing. */
-function releaseRecognition(st){
-  var r = st && st.rec;
-  if(!r) return;
-  r.onresult = null;
-  r.onerror = null;
-  r.onstart = null;
-  if(st.ended || !st.started){ r.onend = null; return; }
-  recEnding = r;
-  r.onend = function(){
-    r.onend = null;
-    lastRecEndAt = Date.now();
-    if(recEnding === r) recEnding = null;
-    if(pendingBegin){ var begin = pendingBegin; pendingBegin = null; begin(); }
-  };
-  try{ r.stop(); }catch(e){}
-}
 function setSpeakStatus(slot, text){
   var el = document.getElementById("speak-status-" + slot);
   if(el) el.textContent = text;
 }
-function clearSpeakTimers(st){
-  if(st.timer) clearTimeout(st.timer);
-  if(st.beginTimer) clearTimeout(st.beginTimer);
-  if(st.restartTimer) clearTimeout(st.restartTimer);
-  if(st.finishTimer) clearTimeout(st.finishTimer);
-  st.timer = st.beginTimer = st.restartTimer = st.finishTimer = null;
+/* Diagnostic line, always visible on expression/review screens: the
+   session state plus the raw live transcript, so it is obvious whether
+   the microphone is hearing anything at all. */
+function updateDiag(){
+  var label;
+  if(!mic) label = "꺼짐 (말하기를 누르면 켜져요)";
+  else if(mic.state === "listening") label = capture ? "듣고 있어요 · 수집 중" : "듣고 있어요 · 대기 중";
+  else if(mic.state === "starting") label = "준비 중";
+  else label = micWanted ? "준비 중 (다시 연결 중)" : "꺼짐";
+  var live = mic && mic.liveText ? mic.liveText : "";
+  if(live.length > 90) live = "…" + live.slice(-90);
+  var text = "마이크 상태: " + label
+    + (mic && mic.lastError ? " · 최근 오류: " + mic.lastError : "")
+    + "\n실시간 인식: " + (live || "—");
+  var els = document.querySelectorAll(".mic-diag");
+  for(var i=0;i<els.length;i++) els[i].textContent = text;
+}
+/* Transcript collected inside the open window: segments that already
+   existed when it opened count only by what they grew beyond the
+   snapshot, new segments count in full. Recomputed from the cumulative
+   result list on every event, so nothing can be double-counted. */
+function captureHeard(){
+  if(!capture) return "";
+  var parts = [capture.baseText];
+  if(mic){
+    mic.segments.forEach(function(seg, i){
+      var snap = capture.snapshot[i];
+      if(snap === undefined){ parts.push(seg.text); return; }
+      if(seg.text === snap) return;
+      var k = 0;
+      while(k < snap.length && k < seg.text.length && snap[k] === seg.text[k]) k++;
+      parts.push(seg.text.slice(k));
+    });
+  }
+  return parts.join(" ").replace(/\s+/g, " ").trim();
+}
+function createMic(lang){
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR) return null;
+  var m = { rec:null, lang:lang, state:"starting", segments:[], liveText:"",
+            lastError:"", denied:false, bornAt:Date.now(), restartTimer:null };
+  var r = new SR();
+  r.lang = LANGS[lang].rec;
+  r.continuous = true;
+  r.interimResults = true;
+  r.maxAlternatives = 1;
+  m.rec = r;
+  mic = m;
+  r.onstart = function(){
+    if(mic !== m) return;
+    m.state = "listening";
+    if(capture && !capture.closing){
+      setSpeakStatus(capture.slot, "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요.");
+    }
+    updateDiag();
+  };
+  r.onresult = function(e){
+    if(mic !== m) return;
+    m.state = "listening";
+    var segs = [];
+    for(var i=0;i<e.results.length;i++){
+      segs.push({ text:e.results[i][0].transcript, final:e.results[i].isFinal });
+    }
+    m.segments = segs;
+    m.liveText = segs.map(function(s){ return s.text; }).join(" ").replace(/\s+/g, " ").trim();
+    if(capture){
+      var heard = captureHeard();
+      var el = document.getElementById("heard-" + capture.slot);
+      if(el) el.textContent = heard;
+      if(capture.closing && heard){ finishCapture(); return; }
+    }
+    updateDiag();
+  };
+  r.onerror = function(e){
+    if(mic !== m) return;
+    m.lastError = e.error;
+    if(e.error === "not-allowed" || e.error === "service-not-allowed"){
+      m.denied = true;
+      micWanted = false;
+      if(capture){ finishCapture("denied"); return; }
+    }
+    /* no-speech / aborted / network: onend follows and the session is
+       recreated there; an open window keeps collecting across it. */
+    updateDiag();
+  };
+  r.onend = function(){
+    if(mic !== m) return;
+    m.state = "ended";
+    if(Date.now() - m.bornAt < 4000) micQuickEnds++; else micQuickEnds = 0;
+    if(capture){
+      /* keep what the window already collected, then start counting
+         from scratch in the replacement session */
+      capture.baseText = captureHeard();
+      capture.snapshot = {};
+    }
+    if(micWanted && !m.denied){
+      if(micQuickEnds > 6){
+        m.lastError = (m.lastError || "종료됨") + " (자동 재연결 중단 — 말하기를 다시 눌러 주세요)";
+      } else {
+        var delay = Math.min(350 + micQuickEnds * 350, 2500);
+        m.restartTimer = setTimeout(function(){
+          if(mic === m && micWanted) createMic(m.lang);
+        }, delay);
+      }
+    }
+    updateDiag();
+  };
+  try{ r.start(); }
+  catch(e){
+    m.state = "ended";
+    m.lastError = "시작 실패";
+    if(micWanted){
+      m.restartTimer = setTimeout(function(){
+        if(mic === m && micWanted) createMic(m.lang);
+      }, 600);
+    }
+  }
+  updateDiag();
+  return m;
+}
+function ensureMic(lang){
+  micWanted = true;
+  if(mic && mic.lang === lang && mic.state !== "ended") return mic;
+  if(mic && mic.lang !== lang) shutdownMic();
+  micWanted = true;
+  return createMic(lang);
+}
+function closeCapture(){
+  if(!capture) return;
+  if(capture.timer) clearTimeout(capture.timer);
+  if(capture.graceTimer) clearTimeout(capture.graceTimer);
+  resetSpeakBtn(capture.btn);
+  capture = null;
+  updateDiag();
+}
+function shutdownMic(){
+  micWanted = false;
+  closeCapture();
+  if(mic){
+    if(mic.restartTimer) clearTimeout(mic.restartTimer);
+    var r = mic.rec;
+    mic = null;
+    if(r){
+      r.onstart = r.onresult = r.onerror = r.onend = null;
+      try{ r.stop(); }catch(e){}
+    }
+  }
+  updateDiag();
+}
+/* Entering a question/result screen: close any open window but keep the
+   session running for the next attempt; only a language change ends it. */
+function enterSpeakScreen(lang){
+  closeCapture();
+  if(mic && mic.lang !== lang) shutdownMic();
 }
 function startSpeaking(slot, btn){
   var target = speakTarget(slot);
@@ -1131,190 +1269,60 @@ function startSpeaking(slot, btn){
     });
     return;
   }
-  var wasPlaying = !player.paused && !player.ended;
   stopAudio();
-  if(recState) stopRecognition(true);
-  var st = { slot:slot, target:target, btn:btn, rec:null, finalText:"", interim:"",
-             done:false, stopping:false, started:false, listening:false, ended:false,
-             restarts:0, noSpeechRestarts:0, earlyStopUsed:false,
-             timer:null, beginTimer:null, restartTimer:null, finishTimer:null };
-  recState = st;
+  closeCapture();
+  micQuickEnds = 0; /* a manual tap retries with a clean slate */
+  var m = ensureMic(target.lang);
+  capture = { slot:slot, target:target, btn:btn, baseText:"", snapshot:{},
+              closing:false, earlyUsed:false, timer:null, graceTimer:null };
+  if(m) m.segments.forEach(function(seg, i){ capture.snapshot[i] = seg.text; });
   btn.textContent = "종료하기";
   btn.classList.add("recording");
   btn.setAttribute("data-speak-stop", slot);
-  box.innerHTML = '<div class="speak-box"><div class="status" id="speak-status-'+slot+'">마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요.</div>'
-    + '<div class="heard" id="heard-'+slot+'"></div></div>';
-  /* iOS Safari needs a beat to hand the audio session from playback
-     (the feedback voice) back to the microphone, and to fully release
-     the previous recognizer. Starting sooner gives a session that
-     looks alive but hears silence, so begin only after both settle.
-     The status line only switches to "듣고 있어요" at onstart, so the
-     user speaks once the microphone is really capturing. */
-  var earliest = Date.now() + (wasPlaying ? 700 : 300);
-  if(lastRecEndAt) earliest = Math.max(earliest, lastRecEndAt + 700);
-  /* Every handler checks it still belongs to the live session, so a late
-     event from a previous recognizer can never finish or corrupt this one. */
-  function bind(r){
-    r.onstart = function(){
-      if(recState !== st || st.done) return;
-      st.listening = true;
-      if(!st.stopping) setSpeakStatus(slot, "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요.");
-    };
-    r.onresult = function(e){
-      if(recState !== st || st.done) return;
-      st.listening = true;
-      var interim = "";
-      for(var i=e.resultIndex;i<e.results.length;i++){
-        if(e.results[i].isFinal) st.finalText += e.results[i][0].transcript;
-        else interim += e.results[i][0].transcript;
-      }
-      st.interim = interim;
-      var el = document.getElementById("heard-" + slot);
-      if(el) el.textContent = (st.finalText + interim) || "";
-      if(st.stopping && st.finalText.trim()){
-        if(st.finishTimer) clearTimeout(st.finishTimer);
-        st.finishTimer = setTimeout(function(){
-          if(recState === st && !st.done) finishSpeaking("result");
-        }, 300);
-      }
-    };
-    r.onerror = function(e){
-      if(recState !== st || st.done || st.stopping) return;
-      if(e.error === "not-allowed" || e.error === "service-not-allowed"){
-        finishSpeaking("denied");
-      } else if(e.error === "no-speech"){
-        /* iOS fires no-speech when the mic was not really capturing yet
-           (common right after feedback playback). Restart quietly a
-           couple of times instead of declaring silence. */
-        if(!st.finalText.trim() && st.noSpeechRestarts < 2){
-          st.noSpeechRestarts++;
-          setSpeakStatus(slot, "다시 듣고 있어요. 마이크 가까이에서 말씀해 주세요.");
-          scheduleRestart(450);
-        } else if(st.finalText.trim()){
-          finishSpeaking("result");
-        } else {
-          finishSpeaking("silence");
-        }
-      } else if(e.error === "aborted"){
-        scheduleRestart(500);
-      } else if(st.finalText.trim()){
-        finishSpeaking("result");
-      } else if(st.restarts < 2){
-        scheduleRestart(500);
-      } else {
-        finishSpeaking("error");
-      }
-    };
-    r.onend = function(){
-      st.ended = true;
-      lastRecEndAt = Date.now();
-      if(recEnding === r) recEnding = null;
-      if(recState !== st || st.done) return;
-      if(st.stopping){ finishSpeaking("result"); return; }
-      /* iOS ends the recognizer on its own after a phrase or a pause
-         even with continuous=true. Keep the session alive until the
-         user taps 종료하기 by starting a fresh recognizer. */
-      scheduleRestart(350);
-    };
-  }
-  function begin(){
-    if(recState !== st || st.done || st.stopping || st.started) return;
-    var r = new SR();
-    r.lang = LANGS[target.lang].rec;
-    r.continuous = true;
-    r.interimResults = true;
-    r.maxAlternatives = 1;
-    st.rec = r;
-    rec = r;
-    st.ended = false;
-    bind(r);
-    try{ r.start(); st.started = true; }
-    catch(e){ scheduleRestart(500); }
-  }
-  function scheduleBegin(){
-    if(recState !== st || st.done || st.stopping) return;
-    var delay = Math.max(0, earliest - Date.now());
-    st.beginTimer = setTimeout(function(){ st.beginTimer = null; begin(); }, delay);
-  }
-  function scheduleRestart(delay){
-    if(recState !== st || st.done || st.stopping || st.restartTimer) return;
-    if(st.interim){ st.finalText += st.interim; st.interim = ""; }
-    if(st.rec){ st.rec.onresult = null; st.rec.onerror = null; st.rec.onstart = null; st.rec.onend = null; }
-    st.rec = null;
-    st.started = false;
-    st.listening = false;
-    lastRecEndAt = Date.now();
-    if(++st.restarts > 12){ finishSpeaking(st.finalText.trim() ? "result" : "error"); return; }
-    st.restartTimer = setTimeout(function(){ st.restartTimer = null; begin(); }, delay);
-  }
-  st.timer = setTimeout(function(){
-    if(recState === st){ st.earlyStopUsed = true; stopAndCheck(); }
-  }, 45000);
-  if(recEnding){
-    /* Previous session still closing: start the moment its onend lands,
-       with a fallback in case it never fires. */
-    pendingBegin = scheduleBegin;
-    setTimeout(function(){
-      if(pendingBegin === scheduleBegin){ pendingBegin = null; recEnding = null; scheduleBegin(); }
-    }, 2000);
-  } else {
-    scheduleBegin();
-  }
+  var ready = m && m.state === "listening";
+  box.innerHTML = '<div class="speak-box"><div class="status" id="speak-status-'+slot+'">'
+    + (ready ? "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요."
+             : "마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요.")
+    + '</div><div class="heard" id="heard-'+slot+'"></div></div>';
+  capture.timer = setTimeout(function(){ stopAndCheck(); }, 45000);
+  updateDiag();
 }
 function stopAndCheck(){
-  var st = recState;
-  if(!st || st.done || st.stopping) return;
-  var heard = (st.finalText + " " + st.interim).trim();
-  if(heard){
-    st.stopping = true;
-    if(st.rec && st.started){ try{ st.rec.stop(); }catch(e){} }
-    finishSpeaking("result");
+  if(!capture || capture.closing) return;
+  var heard = captureHeard();
+  if(!heard && (!mic || mic.state !== "listening") && !capture.earlyUsed){
+    /* spoke before the session was up: keep the window open instead of
+       judging it as silence */
+    capture.earlyUsed = true;
+    setSpeakStatus(capture.slot, "아직 준비 중이었어요. “듣고 있어요”가 뜨면 말씀하신 뒤 종료하기를 다시 눌러 주세요.");
     return;
   }
-  if(!st.listening && !st.earlyStopUsed){
-    /* The user spoke while the microphone was still being prepared;
-       the old flow judged that as silence. Keep listening and let
-       them say it once the status shows we can hear. */
-    st.earlyStopUsed = true;
-    setSpeakStatus(st.slot, "아직 준비 중이었어요. “듣고 있어요”가 뜨면 말씀하신 뒤 종료하기를 다시 눌러 주세요.");
+  if(!heard){
+    /* brief grace for a final result still in flight; the window stays
+       open and collecting until it lands or the grace runs out */
+    capture.closing = true;
+    setSpeakStatus(capture.slot, "확인하고 있어요…");
+    capture.graceTimer = setTimeout(function(){ finishCapture(); }, 900);
+    updateDiag();
     return;
   }
-  st.stopping = true;
-  setSpeakStatus(st.slot, "확인하고 있어요…");
-  if(st.beginTimer){ clearTimeout(st.beginTimer); st.beginTimer = null; }
-  if(st.restartTimer){ clearTimeout(st.restartTimer); st.restartTimer = null; }
-  if(st.rec && st.started){ try{ st.rec.stop(); }catch(e){} }
-  /* Give a late final result time to land before calling it silence;
-     onend or a final result finishes sooner. */
-  st.finishTimer = setTimeout(function(){
-    if(recState === st && !st.done) finishSpeaking("result");
-  }, 3000);
+  finishCapture();
 }
-function stopRecognition(silent){
-  var st = recState;
-  pendingBegin = null;
-  if(!st){ rec = null; return; }
-  clearSpeakTimers(st);
-  st.done = true;
-  releaseRecognition(st);
-  resetSpeakBtn(st.btn);
-  rec = null;
-  recState = null;
-}
-function finishSpeaking(kind){
-  var st = recState;
-  if(!st || st.done) return;
-  st.done = true;
-  clearSpeakTimers(st);
-  pendingBegin = null;
-  var target = st.target, slot = st.slot;
-  releaseRecognition(st);
-  rec = null;
-  recState = null;
-  resetSpeakBtn(st.btn);
+/* Close the window and judge it. The recognizer keeps running: during
+   the spoken feedback nothing is collected, and the next 말하기 opens a
+   new window on this same session. */
+function finishCapture(kind){
+  var c = capture;
+  if(!c) return;
+  var heard = captureHeard();
+  if(c.timer) clearTimeout(c.timer);
+  if(c.graceTimer) clearTimeout(c.graceTimer);
+  capture = null;
+  resetSpeakBtn(c.btn);
+  updateDiag();
+  var target = c.target, slot = c.slot;
   var box = document.getElementById("speak-" + slot);
   if(!box) return;
-  var heard = (st.finalText + " " + st.interim).trim();
   if(kind === "denied"){
     box.innerHTML = '<div class="speak-box"><div class="status">마이크를 사용할 수 없어요.</div>'
       + '<div class="heard">브라우저 설정에서 마이크 권한을 허용한 뒤 다시 눌러 주세요. 정확한 표현을 들려드릴게요.</div></div>';
@@ -1323,15 +1331,9 @@ function finishSpeaking(kind){
     });
     return;
   }
-  if(kind === "error" && !heard){
-    box.innerHTML = '<div class="speak-box"><div class="status">음성 인식에 문제가 생겼어요.</div>'
-      + '<div class="heard">정확한 표현을 천천히 들려드릴게요. 다시 시도해 보세요.</div></div>';
-    playAudio(exprSrc(target.lang, target.day, target.idx), 0.65, null);
-    return;
-  }
   if(!heard){
     box.innerHTML = '<div class="speak-box"><div class="status">음성이 들리지 않았어요.</div>'
-      + '<div class="heard">마이크 가까이에서 다시 말해 보세요. 정확한 표현을 들려드릴게요.</div></div>';
+      + '<div class="heard">아래 실시간 인식에 말한 내용이 뜨는지 확인하며, 마이크 가까이에서 다시 말해 보세요. 정확한 표현을 들려드릴게요.</div></div>';
     playAudio(audioSrc("fb-silence"), 1, null, function(){
       playAudio(exprSrc(target.lang, target.day, target.idx), 0.65, null);
     });
