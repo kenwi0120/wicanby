@@ -1030,6 +1030,9 @@ function renderResult(){
 
 /* ---------- speaking practice ---------- */
 var rec = null, recState = null;
+/* A recognizer that was aborted but whose onend has not fired yet, and
+   the next session's start waiting on it. See releaseRecognition. */
+var recEnding = null, pendingBegin = null;
 function tokens(lang, text){
   if(lang === "en"){
     return (text.toLowerCase().match(/[a-z']+/g) || []);
@@ -1065,6 +1068,31 @@ function speakTarget(slot){
   return { lang:quiz.lang, day:quiz.day, idx:i,
            expr:DATA.days[quiz.day][quiz.lang][i][0] };
 }
+function resetSpeakBtn(btn){
+  if(!btn) return;
+  btn.textContent = "말하기";
+  btn.classList.remove("recording");
+  btn.removeAttribute("data-speak-stop");
+}
+/* Detach a finished session from its recognizer. If the recognizer was
+   started but its onend has not fired yet (iOS Safari delivers it late,
+   often while the feedback audio is playing), remember it in recEnding:
+   the next session must wait for that onend before starting, or the new
+   session is aborted on the spot and the button looks dead. */
+function releaseRecognition(st){
+  var r = st && st.rec;
+  if(!r) return;
+  r.onresult = null;
+  r.onerror = null;
+  if(st.ended || !st.started){ r.onend = null; return; }
+  recEnding = r;
+  r.onend = function(){
+    r.onend = null;
+    if(recEnding === r) recEnding = null;
+    if(pendingBegin){ var begin = pendingBegin; pendingBegin = null; begin(); }
+  };
+  try{ r.abort(); }catch(e){}
+}
 function startSpeaking(slot, btn){
   var target = speakTarget(slot);
   var box = document.getElementById("speak-" + slot);
@@ -1079,74 +1107,116 @@ function startSpeaking(slot, btn){
     return;
   }
   stopAudio();
-  if(rec){ stopRecognition(true); }
-  rec = new SR();
-  rec.lang = LANGS[target.lang].rec;
-  rec.continuous = true;
-  rec.interimResults = true;
-  recState = { slot:slot, target:target, btn:btn, finalText:"", interim:"", done:false, stopping:false };
+  if(recState) stopRecognition(true);
+  var st = { slot:slot, target:target, btn:btn, rec:null, finalText:"", interim:"",
+             done:false, stopping:false, started:false, ended:false, retries:0, timer:null };
+  recState = st;
   btn.textContent = "종료하기";
   btn.classList.add("recording");
   btn.setAttribute("data-speak-stop", slot);
   box.innerHTML = '<div class="speak-box"><div class="status">듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요.</div>'
     + '<div class="heard" id="heard-'+slot+'"></div></div>';
-  rec.onresult = function(e){
-    if(!recState || recState.done) return;
-    var interim = "";
-    for(var i=e.resultIndex;i<e.results.length;i++){
-      if(e.results[i].isFinal) recState.finalText += e.results[i][0].transcript;
-      else interim += e.results[i][0].transcript;
-    }
-    recState.interim = interim;
-    var el = document.getElementById("heard-" + slot);
-    if(el) el.textContent = (recState.finalText + interim) || "";
-  };
-  rec.onerror = function(e){
-    if(!recState || recState.done) return;
-    if(e.error === "not-allowed" || e.error === "service-not-allowed"){
-      finishSpeaking("denied");
-    } else if(e.error === "no-speech"){
-      finishSpeaking("silence");
-    } else if(e.error !== "aborted"){
-      finishSpeaking("error");
-    }
-  };
-  rec.onend = function(){
-    if(recState && !recState.done) finishSpeaking("result");
-  };
-  try{ rec.start(); }
-  catch(e){ finishSpeaking("error"); return; }
-  recState.timer = setTimeout(function(){ stopAndCheck(); }, 30000);
+  /* Every handler checks it still belongs to the live session, so a late
+     event from a previous recognizer can never finish or corrupt this one. */
+  function bind(r){
+    r.onresult = function(e){
+      if(recState !== st || st.done) return;
+      var interim = "";
+      for(var i=e.resultIndex;i<e.results.length;i++){
+        if(e.results[i].isFinal) st.finalText += e.results[i][0].transcript;
+        else interim += e.results[i][0].transcript;
+      }
+      st.interim = interim;
+      var el = document.getElementById("heard-" + slot);
+      if(el) el.textContent = (st.finalText + interim) || "";
+    };
+    r.onerror = function(e){
+      if(recState !== st || st.done) return;
+      if(e.error === "not-allowed" || e.error === "service-not-allowed"){
+        finishSpeaking("denied");
+      } else if(e.error === "no-speech"){
+        finishSpeaking("silence");
+      } else if(e.error === "aborted"){
+        /* The previous session was still closing when this one started;
+           retry with a fresh recognizer instead of giving up. */
+        if(!st.stopping) retryBegin();
+      } else {
+        finishSpeaking("error");
+      }
+    };
+    r.onend = function(){
+      st.ended = true;
+      if(recEnding === r) recEnding = null;
+      if(recState === st && !st.done) finishSpeaking("result");
+    };
+  }
+  function begin(){
+    if(recState !== st || st.done || st.stopping || st.started) return;
+    var r = new SR();
+    r.lang = LANGS[target.lang].rec;
+    r.continuous = true;
+    r.interimResults = true;
+    st.rec = r;
+    rec = r;
+    st.ended = false;
+    bind(r);
+    try{ r.start(); st.started = true; }
+    catch(e){ retryBegin(); }
+  }
+  function retryBegin(){
+    if(recState !== st || st.done || st.stopping) return;
+    if(st.rec){ st.rec.onresult = null; st.rec.onerror = null; st.rec.onend = null; }
+    st.rec = null;
+    st.started = false;
+    if(++st.retries > 6){ finishSpeaking("error"); return; }
+    setTimeout(begin, 300);
+  }
+  st.timer = setTimeout(function(){ if(recState === st) stopAndCheck(); }, 30000);
+  if(recEnding){
+    /* Previous session still closing: start the moment its onend lands,
+       with a fallback in case it never fires. */
+    pendingBegin = begin;
+    setTimeout(function(){
+      if(pendingBegin === begin){ pendingBegin = null; recEnding = null; begin(); }
+    }, 1200);
+  } else {
+    begin();
+  }
 }
 function stopAndCheck(){
-  if(!rec || !recState || recState.done) return;
-  recState.stopping = true;
-  var heard = (recState.finalText + " " + recState.interim).trim();
-  try{ rec.stop(); }catch(e){}
+  var st = recState;
+  if(!st || st.done) return;
+  st.stopping = true;
+  var heard = (st.finalText + " " + st.interim).trim();
+  if(st.rec && st.started){ try{ st.rec.stop(); }catch(e){} }
   /* collected speech is judged at once; only silence waits briefly for a late final result */
   if(heard){ finishSpeaking("result"); return; }
   setTimeout(function(){
-    if(recState && !recState.done) finishSpeaking("result");
+    if(recState === st && !st.done) finishSpeaking("result");
   }, 1000);
 }
 function stopRecognition(silent){
-  if(recState && recState.timer) clearTimeout(recState.timer);
-  if(rec){ try{ rec.abort(); }catch(e){} rec = null; }
-  if(silent) recState = null;
+  var st = recState;
+  pendingBegin = null;
+  if(!st){ rec = null; return; }
+  if(st.timer) clearTimeout(st.timer);
+  st.done = true;
+  releaseRecognition(st);
+  resetSpeakBtn(st.btn);
+  rec = null;
+  recState = null;
 }
 function finishSpeaking(kind){
-  if(!recState || recState.done) return;
-  recState.done = true;
-  clearTimeout(recState.timer);
-  var st = recState, target = st.target, slot = st.slot;
-  var btn = st.btn;
-  if(rec){ try{ rec.abort(); }catch(e){} }
-  rec = null; recState = null;
-  if(btn){
-    btn.textContent = "말하기";
-    btn.classList.remove("recording");
-    btn.removeAttribute("data-speak-stop");
-  }
+  var st = recState;
+  if(!st || st.done) return;
+  st.done = true;
+  if(st.timer) clearTimeout(st.timer);
+  pendingBegin = null;
+  var target = st.target, slot = st.slot;
+  releaseRecognition(st);
+  rec = null;
+  recState = null;
+  resetSpeakBtn(st.btn);
   var box = document.getElementById("speak-" + slot);
   if(!box) return;
   var heard = (st.finalText + " " + st.interim).trim();
