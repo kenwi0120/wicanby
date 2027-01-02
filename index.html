@@ -1536,23 +1536,26 @@ function renderResult(){
 }
 
 /* ---------- speaking practice ---------- */
-/* One long-lived continuous recognizer per language. The first 말하기 tap
-   starts it; after that it is never stopped or aborted between attempts.
-   말하기 only opens a capture window over the running session and
-   종료하기 only closes that window and judges the transcript collected
-   inside it, so a second, third, ... attempt reuses the very session
-   that heard the first one. (Stopping and restarting the recognizer
-   after the spoken feedback left the next session capturing silence on
-   iOS Safari: "음성이 들리지 않았어요" on every retry.)
-   While feedback plays, no window is open, so the feedback voice the
-   microphone picks up is never collected; the next window snapshots the
-   transcript so far and only counts what arrives after it opens.
-   A fresh session is created only when the running one ends on its own
-   (or the language changes, or the user leaves to the home screen). */
-var mic = null;        /* {rec, lang, state, segments, liveText, lastError, denied, bornAt, restartTimer} */
-var capture = null;    /* open capture window {slot, target, btn, baseText, snapshot, closing, earlyUsed, timer, graceTimer} */
-var micWanted = false; /* keep a session alive (auto-recreate if it ends) */
-var micQuickEnds = 0;  /* consecutive sessions that died almost immediately */
+/* A brand-new recognizer for every attempt: continuous=false,
+   interimResults=true, created on the 말하기 tap and discarded after
+   judging. Nothing is carried over between attempts — no long-lived
+   session, no snapshot of a previous transcript, no diffing. (The old
+   design kept one continuous session per language and judged only what
+   grew beyond a snapshot of its result list; on iOS Safari that list
+   can be reused/replaced, so saying the same expression again produced
+   a zero diff and "음성이 들리지 않았어요" on every retry, and feedback
+   playback could leave the kept-alive session capturing silence.)
+   Before a new recognizer starts, any previous one is aborted and its
+   onend is awaited (800ms at most), so start() never runs while the
+   previous session is still winding down. 종료하기 calls stop() and
+   then waits for the final result or onend (2.5s at most) before
+   judging whatever was collected, interim included. */
+var speakAttempt = null;  /* the attempt in progress, or null */
+var lastRecState = null;  /* {rec, ended, waiters} of the most recent
+                             recognizer, kept after its attempt is judged
+                             so the next start can wait for it to end */
+var micDiag = { liveText:"", lastError:"" };
+var speakSeq = 0;
 function tokens(lang, text){
   if(lang === "en"){
     return (text.toLowerCase().match(/[a-z']+/g) || []);
@@ -1599,159 +1602,220 @@ function setSpeakStatus(slot, text){
   if(el) el.textContent = text;
 }
 /* Diagnostic line, always visible on expression/review screens: the
-   session state plus the raw live transcript, so it is obvious whether
-   the microphone is hearing anything at all. */
+   microphone state plus the raw live transcript of the current attempt,
+   so it is obvious whether the microphone is hearing anything at all. */
 function updateDiag(){
-  var label;
-  if(!mic) label = "꺼짐 (말하기를 누르면 켜져요)";
-  else if(mic.state === "listening") label = capture ? "듣고 있어요 · 수집 중" : "듣고 있어요 · 대기 중";
-  else if(mic.state === "starting") label = "준비 중";
-  else label = micWanted ? "준비 중 (다시 연결 중)" : "꺼짐";
-  var live = mic && mic.liveText ? mic.liveText : "";
+  var label, live;
+  if(speakAttempt){
+    var ph = speakAttempt.stopRequested ? "closing" : speakAttempt.phase;
+    label = ph === "listening" ? "듣고 있어요 · 수집 중"
+      : ph === "closing" ? "확인하고 있어요"
+      : "준비 중";
+    live = attemptHeard(speakAttempt);
+  } else {
+    label = "꺼짐 (말하기를 누르면 켜져요)";
+    live = micDiag.liveText;
+  }
   if(live.length > 90) live = "…" + live.slice(-90);
   var text = "마이크 상태: " + label
-    + (mic && mic.lastError ? " · 최근 오류: " + mic.lastError : "")
+    + (micDiag.lastError ? " · 최근 오류: " + micDiag.lastError : "")
     + "\n실시간 인식: " + (live || "—");
   var els = document.querySelectorAll(".mic-diag");
   for(var i=0;i<els.length;i++) els[i].textContent = text;
 }
-/* Transcript collected inside the open window: segments that already
-   existed when it opened count only by what they grew beyond the
-   snapshot, new segments count in full. Recomputed from the cumulative
-   result list on every event, so nothing can be double-counted. */
-function captureHeard(){
-  if(!capture) return "";
-  var parts = [capture.baseText];
-  if(mic){
-    mic.segments.forEach(function(seg, i){
-      var snap = capture.snapshot[i];
-      if(snap === undefined){ parts.push(seg.text); return; }
-      if(seg.text === snap) return;
-      var k = 0;
-      while(k < snap.length && k < seg.text.length && snap[k] === seg.text[k]) k++;
-      parts.push(seg.text.slice(k));
+/* What this attempt has collected so far: final results by index, with
+   any still-interim result at its index. Only results from
+   e.resultIndex onward are ever recorded (see onresult), and each
+   attempt starts with empty maps, so a repeated expression is collected
+   in full every time. */
+function attemptHeard(a){
+  var seen = {}, parts = [], i;
+  for(i in a.finalMap) seen[i] = 1;
+  for(i in a.interimMap) seen[i] = 1;
+  Object.keys(seen)
+    .sort(function(x, y){ return x - y; })
+    .forEach(function(k){
+      var t = a.finalMap[k] !== undefined ? a.finalMap[k] : a.interimMap[k];
+      if(t) parts.push(t);
     });
-  }
   return parts.join(" ").replace(/\s+/g, " ").trim();
 }
-function createMic(lang){
-  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  if(!SR) return null;
-  var m = { rec:null, lang:lang, state:"starting", segments:[], liveText:"",
-            lastError:"", denied:false, bornAt:Date.now(), restartTimer:null };
-  var r = new SR();
-  r.lang = LANGS[lang].rec;
-  r.continuous = true;
-  r.interimResults = true;
-  r.maxAlternatives = 1;
-  m.rec = r;
-  mic = m;
-  r.onstart = function(){
-    if(mic !== m) return;
-    m.state = "listening";
-    if(capture && !capture.closing){
-      setSpeakStatus(capture.slot, "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요.");
-    }
-    updateDiag();
-  };
-  r.onresult = function(e){
-    if(mic !== m) return;
-    m.state = "listening";
-    var segs = [];
-    for(var i=0;i<e.results.length;i++){
-      segs.push({ text:e.results[i][0].transcript, final:e.results[i].isFinal });
-    }
-    m.segments = segs;
-    m.liveText = segs.map(function(s){ return s.text; }).join(" ").replace(/\s+/g, " ").trim();
-    if(capture){
-      var heard = captureHeard();
-      var el = document.getElementById("heard-" + capture.slot);
-      if(el) el.textContent = heard;
-      if(capture.closing && heard){ finishCapture(); return; }
-    }
-    updateDiag();
-  };
-  r.onerror = function(e){
-    if(mic !== m) return;
-    m.lastError = e.error;
-    if(e.error === "not-allowed" || e.error === "service-not-allowed"){
-      m.denied = true;
-      micWanted = false;
-      if(capture){ finishCapture("denied"); return; }
-    }
-    /* no-speech / aborted / network: onend follows and the session is
-       recreated there; an open window keeps collecting across it. */
-    updateDiag();
-  };
-  r.onend = function(){
-    if(mic !== m) return;
-    m.state = "ended";
-    if(Date.now() - m.bornAt < 4000) micQuickEnds++; else micQuickEnds = 0;
-    if(capture){
-      /* keep what the window already collected, then start counting
-         from scratch in the replacement session */
-      capture.baseText = captureHeard();
-      capture.snapshot = {};
-    }
-    if(micWanted && !m.denied){
-      if(micQuickEnds > 6){
-        m.lastError = (m.lastError || "종료됨") + " (자동 재연결 중단 — 말하기를 다시 눌러 주세요)";
-      } else {
-        var delay = Math.min(350 + micQuickEnds * 350, 2500);
-        m.restartTimer = setTimeout(function(){
-          if(mic === m && micWanted) createMic(m.lang);
-        }, delay);
-      }
-    }
-    updateDiag();
-  };
-  try{ r.start(); }
-  catch(e){
-    m.state = "ended";
-    m.lastError = "시작 실패";
-    if(micWanted){
-      m.restartTimer = setTimeout(function(){
-        if(mic === m && micWanted) createMic(m.lang);
-      }, 600);
-    }
+function attemptHasFinal(a){
+  for(var i in a.finalMap) if(a.finalMap[i]) return true;
+  return false;
+}
+function attemptHasInterim(a){
+  for(var i in a.interimMap) if(a.interimMap[i]) return true;
+  return false;
+}
+function markRecEnded(rs){
+  if(!rs || rs.ended) return;
+  rs.ended = true;
+  var waiters = rs.waiters;
+  rs.waiters = [];
+  waiters.forEach(function(fn){ fn(); });
+}
+/* Run cb once this recognizer has ended, or after timeout ms,
+   whichever comes first. */
+function waitForRecEnd(rs, timeout, cb){
+  if(!rs || rs.ended){ cb(); return; }
+  var done = false;
+  var timer = setTimeout(function(){
+    if(done) return;
+    done = true;
+    cb();
+  }, timeout);
+  rs.waiters.push(function(){
+    if(done) return;
+    done = true;
+    clearTimeout(timer);
+    cb();
+  });
+}
+function abortRecState(rs){
+  if(rs && !rs.ended){
+    try{ rs.rec.abort(); }catch(e){}
   }
-  updateDiag();
-  return m;
 }
-function ensureMic(lang){
-  micWanted = true;
-  if(mic && mic.lang === lang && mic.state !== "ended") return mic;
-  if(mic && mic.lang !== lang) shutdownMic();
-  micWanted = true;
-  return createMic(lang);
+function clearAttemptTimers(a){
+  ["closingTimer", "safetyTimer", "retryTimer", "errorTimer"].forEach(function(k){
+    if(a[k]){ clearTimeout(a[k]); a[k] = null; }
+  });
 }
-function closeCapture(){
-  if(!capture) return;
-  if(capture.timer) clearTimeout(capture.timer);
-  if(capture.graceTimer) clearTimeout(capture.graceTimer);
-  resetSpeakBtn(capture.btn);
-  capture = null;
+/* Discard an attempt without judging it (screen change, or a new 말하기
+   tap elsewhere). Its recognizer is aborted; lastRecState still tracks
+   it so the next start waits for its onend. */
+function cancelAttempt(a){
+  if(!a) return;
+  if(a.phase !== "done"){
+    a.phase = "done";
+    clearAttemptTimers(a);
+    if(speakAttempt === a) speakAttempt = null;
+    resetSpeakBtn(a.btn);
+    setSpeakStatus(a.slot, "중단됐어요. 말하기를 누르면 다시 시작해요.");
+  }
+  abortRecState(a.recState);
   updateDiag();
 }
 function shutdownMic(){
-  micWanted = false;
-  closeCapture();
-  if(mic){
-    if(mic.restartTimer) clearTimeout(mic.restartTimer);
-    var r = mic.rec;
-    mic = null;
-    if(r){
-      r.onstart = r.onresult = r.onerror = r.onend = null;
-      try{ r.stop(); }catch(e){}
-    }
-  }
+  if(speakAttempt) cancelAttempt(speakAttempt);
+  abortRecState(lastRecState);
+  micDiag.liveText = "";
+  micDiag.lastError = "";
   updateDiag();
 }
-/* Entering a question/result screen: close any open window but keep the
-   session running for the next attempt; only a language change ends it. */
+/* Entering a question/result screen: discard any attempt in progress.
+   The next 말하기 tap creates a fresh recognizer in that screen's
+   language, whatever language the previous attempt used. */
 function enterSpeakScreen(lang){
-  closeCapture();
-  if(mic && mic.lang !== lang) shutdownMic();
+  if(speakAttempt) cancelAttempt(speakAttempt);
+  else abortRecState(lastRecState);
+  micDiag.liveText = "";
+  updateDiag();
+}
+function launchRecognizer(a){
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if(!SR){ finishAttempt(a, "start-failed"); return; }
+  var r = new SR();
+  r.lang = LANGS[a.target.lang].rec;
+  r.continuous = false;
+  r.interimResults = true;
+  r.maxAlternatives = 1;
+  var rs = { rec:r, ended:false, waiters:[] };
+  a.rec = r;
+  a.recState = rs;
+  lastRecState = rs;
+  a.phase = "starting";
+  setSpeakStatus(a.slot, a.stopRequested
+    ? "확인하고 있어요…"
+    : "마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요.");
+  updateDiag();
+  r.onstart = function(){
+    if(speakAttempt !== a || a.phase === "done") return;
+    if(a.stopRequested){ stopRecognizer(a); return; }
+    a.phase = "listening";
+    setSpeakStatus(a.slot, "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요.");
+    updateDiag();
+  };
+  r.onresult = function(e){
+    if(speakAttempt !== a || a.phase === "done") return;
+    if(a.errorTimer){ clearTimeout(a.errorTimer); a.errorTimer = null; }
+    for(var i = e.resultIndex; i < e.results.length; i++){
+      var text = e.results[i][0] ? e.results[i][0].transcript : "";
+      text = (text || "").replace(/\s+/g, " ").trim();
+      if(e.results[i].isFinal){
+        a.finalMap[i] = text;
+        delete a.interimMap[i];
+      } else if(text){
+        a.interimMap[i] = text;
+      } else {
+        delete a.interimMap[i];
+      }
+    }
+    var heard = attemptHeard(a);
+    var el = document.getElementById("heard-" + a.slot);
+    if(el) el.textContent = heard;
+    updateDiag();
+    /* 종료하기 is waiting on this: a final result with nothing still
+       interim settles the attempt right away. */
+    if(a.stopRequested && attemptHasFinal(a) && !attemptHasInterim(a)){
+      finishAttempt(a);
+    }
+  };
+  r.onerror = function(e){
+    if(speakAttempt !== a || a.phase === "done") return;
+    a.errorName = e.error || "";
+    micDiag.lastError = a.errorName;
+    updateDiag();
+    if(a.errorName === "not-allowed" || a.errorName === "service-not-allowed"){
+      finishAttempt(a, "denied");
+      return;
+    }
+    /* no-speech / aborted / network: anything already collected is
+       judged as-is instead of being thrown away. */
+    if(attemptHeard(a)){ finishAttempt(a); return; }
+    /* Nothing collected: onend normally follows and judges there; this
+       fallback covers an onend that never arrives. */
+    if(!a.errorTimer){
+      a.errorTimer = setTimeout(function(){
+        if(speakAttempt === a && a.phase !== "done") finishAttempt(a);
+      }, 1500);
+    }
+  };
+  r.onend = function(){
+    markRecEnded(rs);
+    if(speakAttempt !== a || a.phase === "done") return;
+    /* Ended on its own (or after 종료하기's stop()): judge whatever
+       was collected, interim included. */
+    finishAttempt(a);
+  };
+  try{ r.start(); }
+  catch(err){
+    /* Never started, so no onend is coming for this instance. */
+    markRecEnded(rs);
+    if(speakAttempt !== a || a.phase === "done") return;
+    micDiag.lastError = "시작 실패";
+    if(!a.startRetryUsed && !a.stopRequested){
+      /* The previous session may still have been winding down past the
+         800ms wait: one retry with another fresh instance. */
+      a.startRetryUsed = true;
+      a.phase = "preparing";
+      setSpeakStatus(a.slot, "마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요.");
+      updateDiag();
+      a.retryTimer = setTimeout(function(){
+        if(speakAttempt === a && a.phase === "preparing") launchRecognizer(a);
+      }, 500);
+      return;
+    }
+    finishAttempt(a, "start-failed");
+  }
+}
+function stopRecognizer(a){
+  a.phase = "closing";
+  if(a.recState && !a.recState.ended){
+    try{ a.rec.stop(); }catch(e){}
+  }
+  updateDiag();
 }
 function startSpeaking(slot, btn){
   var target = speakTarget(slot);
@@ -1766,58 +1830,72 @@ function startSpeaking(slot, btn){
     });
     return;
   }
+  /* Stop any feedback/reading playback first: it must not be captured,
+     and on iOS it can hold the audio session the microphone needs. */
   stopAudio();
-  closeCapture();
-  micQuickEnds = 0; /* a manual tap retries with a clean slate */
-  var m = ensureMic(target.lang);
-  capture = { slot:slot, target:target, btn:btn, baseText:"", snapshot:{},
-              closing:false, earlyUsed:false, timer:null, graceTimer:null };
-  if(m) m.segments.forEach(function(seg, i){ capture.snapshot[i] = seg.text; });
+  var prevRecState = lastRecState;
+  if(speakAttempt) cancelAttempt(speakAttempt);
+  else abortRecState(prevRecState);
+  micDiag.liveText = "";
+  micDiag.lastError = "";
+  var a = { id:++speakSeq, slot:slot, target:target, btn:btn,
+            rec:null, recState:null, finalMap:{}, interimMap:{},
+            phase:"preparing", stopRequested:false, errorName:"",
+            startRetryUsed:false, closingTimer:null, safetyTimer:null,
+            retryTimer:null, errorTimer:null };
+  speakAttempt = a;
   btn.textContent = "종료하기";
   btn.classList.add("recording");
   btn.setAttribute("data-speak-stop", slot);
-  var ready = m && m.state === "listening";
   box.innerHTML = '<div class="speak-box"><div class="status" id="speak-status-'+slot+'">'
-    + (ready ? "듣고 있어요. 표현을 따라 말한 뒤 종료하기를 눌러 주세요."
-             : "마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요.")
+    + "마이크를 준비하고 있어요. “듣고 있어요”가 뜨면 말씀해 주세요."
     + '</div><div class="heard" id="heard-'+slot+'"></div></div>';
-  capture.timer = setTimeout(function(){ stopAndCheck(); }, 45000);
+  a.safetyTimer = setTimeout(function(){
+    if(speakAttempt === a) stopAndCheck();
+  }, 45000);
   updateDiag();
+  /* Fresh recognizer only once the previous one has fully ended
+     (800ms at most), never while it is still winding down. */
+  waitForRecEnd(prevRecState, 800, function(){
+    if(speakAttempt !== a || a.phase !== "preparing") return;
+    launchRecognizer(a);
+  });
 }
 function stopAndCheck(){
-  if(!capture || capture.closing) return;
-  var heard = captureHeard();
-  if(!heard && (!mic || mic.state !== "listening") && !capture.earlyUsed){
-    /* spoke before the session was up: keep the window open instead of
-       judging it as silence */
-    capture.earlyUsed = true;
-    setSpeakStatus(capture.slot, "아직 준비 중이었어요. “듣고 있어요”가 뜨면 말씀하신 뒤 종료하기를 다시 눌러 주세요.");
-    return;
+  var a = speakAttempt;
+  if(!a || a.phase === "done" || a.stopRequested) return;
+  a.stopRequested = true;
+  if(a.safetyTimer){ clearTimeout(a.safetyTimer); a.safetyTimer = null; }
+  if(a.btn) a.btn.textContent = "확인 중…";
+  setSpeakStatus(a.slot, "확인하고 있어요…");
+  /* Judge when the final result or onend arrives, or after 2.5s with
+     whatever interim+final has been collected by then. */
+  a.closingTimer = setTimeout(function(){
+    if(speakAttempt === a && a.phase !== "done") finishAttempt(a);
+  }, 2500);
+  if(a.phase === "listening" || a.phase === "starting"){
+    stopRecognizer(a);
   }
-  if(!heard){
-    /* brief grace for a final result still in flight; the window stays
-       open and collecting until it lands or the grace runs out */
-    capture.closing = true;
-    setSpeakStatus(capture.slot, "확인하고 있어요…");
-    capture.graceTimer = setTimeout(function(){ finishCapture(); }, 900);
-    updateDiag();
-    return;
-  }
-  finishCapture();
-}
-/* Close the window and judge it. The recognizer keeps running: during
-   the spoken feedback nothing is collected, and the next 말하기 opens a
-   new window on this same session. */
-function finishCapture(kind){
-  var c = capture;
-  if(!c) return;
-  var heard = captureHeard();
-  if(c.timer) clearTimeout(c.timer);
-  if(c.graceTimer) clearTimeout(c.graceTimer);
-  capture = null;
-  resetSpeakBtn(c.btn);
+  /* Still preparing (waiting out the previous recognizer, or a start
+     retry): launchRecognizer/onstart stops it as soon as it starts,
+     and the 2.5s cap above bounds the wait either way. */
   updateDiag();
-  var target = c.target, slot = c.slot;
+}
+/* Judge the attempt and play the spoken feedback. The recognizer is
+   aborted if it is still running so the feedback is not captured; the
+   next 말하기 tap waits for its onend (800ms at most) and then starts
+   a completely fresh session, identical to the first attempt. */
+function finishAttempt(a, kind){
+  if(!a || a.phase === "done") return;
+  a.phase = "done";
+  clearAttemptTimers(a);
+  var heard = attemptHeard(a);
+  if(speakAttempt === a) speakAttempt = null;
+  resetSpeakBtn(a.btn);
+  abortRecState(a.recState);
+  micDiag.liveText = heard;
+  updateDiag();
+  var target = a.target, slot = a.slot;
   var box = document.getElementById("speak-" + slot);
   if(!box) return;
   if(kind === "denied"){
@@ -1826,6 +1904,14 @@ function finishCapture(kind){
     playAudio(audioSrc("fb-denied"), 1, null, function(){
       playAudio(exprSrc(target.lang, target.day, target.idx), 0.65, null);
     });
+    return;
+  }
+  if(kind === "start-failed"
+      || (!heard && (a.errorName === "audio-capture"
+                     || a.errorName === "language-not-supported"))){
+    box.innerHTML = '<div class="speak-box"><div class="status">마이크를 시작하지 못했어요.</div>'
+      + '<div class="heard">잠시 뒤 말하기를 다시 눌러 주세요. 정확한 표현을 들려드릴게요.</div></div>';
+    playAudio(exprSrc(target.lang, target.day, target.idx), 0.65, null);
     return;
   }
   if(!heard){
